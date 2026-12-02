@@ -6,6 +6,8 @@ generator lifts through its profile pullback to the receiving group.
 Otherwise expand that upstream orbit with an explicit, fail-closed budget.
 The optional partial_lifts path first compresses via exact lift subgroups
 and double-coset representatives, with a separate coset budget.
+The optional symmetric_dp path computes weighted histogram support directly
+when both return groups are full symmetric, without any coset transversal.
 No polynomial-time or empirical ecological claim is made.
 """
 from __future__ import annotations
@@ -13,7 +15,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from math import factorial
+from math import factorial, prod
 
 from .cyclic_history import WalkEdge
 from .cyclic_pair_audit import audit_synchronized_pairs
@@ -143,6 +145,11 @@ class HistoryOrbitFrontier:
     # (edge, source group order, lift group order, source orbit size,
     #  cosets examined, representatives passed)
     partial_lift_audit: tuple[tuple[int, int, int, int, int, int], ...] = ()
+    symmetric_dp_edges: tuple[int, ...] = ()
+    symmetric_dp_transitions: int = 0
+    symmetric_dp_seeds: int = 0
+    # (edge, source orbit size, transition attempts, total layer states, seeds)
+    symmetric_dp_audit: tuple[tuple[int, int, int, int, int], ...] = ()
 
     @property
     def counts_by_stage(self) -> dict[str, int]:
@@ -181,7 +188,9 @@ def _expand_orbit(seed, generators):
 def count_history_frontier(stages: Mapping[str, int], root: str,
                            root_labels: Iterable[int], edges: Iterable[WalkEdge],
                            terminal: str, *, max_expanded: int = 100_000,
-                           partial_lifts: bool = False, max_cosets: int = 100_000
+                           partial_lifts: bool = False, max_cosets: int = 100_000,
+                           symmetric_dp: bool = False,
+                           max_dp_transitions: int = 1_000_000
                            ) -> HistoryOrbitFrontier:
     """Exact all-walk count for terminal and its root-reachable ancestors.
 
@@ -190,7 +199,11 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
     expansion. It is NOT a runtime bound on group/stabilizer searches.
     With partial_lifts=True, prefer a lift-subgroup transversal if its
     index is smaller than the source orbit and it fits max_cosets, summed
-    across used transversals. The old default and its audit remain intact.
+    across used transversals. With symmetric_dp=True, on a nonliftable edge
+    between full symmetric groups prefer exact weighted-histogram DP over
+    either expansion strategy. Its separate cumulative transition budget
+    fails closed if exhausted (no silent fallback). The old default and its
+    audit remain intact. None of these budgets bounds generic group searches.
     """
     if (not isinstance(max_expanded, int) or isinstance(max_expanded, bool)
             or max_expanded < 0):
@@ -200,6 +213,11 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
     if (not isinstance(max_cosets, int) or isinstance(max_cosets, bool)
             or max_cosets < 0):
         raise ValueError("max_cosets must be a nonnegative integer")
+    if not isinstance(symmetric_dp, bool):
+        raise ValueError("symmetric_dp must be boolean")
+    if (not isinstance(max_dp_transitions, int) or isinstance(max_dp_transitions, bool)
+            or max_dp_transitions < 0):
+        raise ValueError("max_dp_transitions must be a nonnegative integer")
     audit = audit_synchronized_pairs(stages, root, root_labels, edges)
     if not audit.reachable(terminal):
         raise ValueError("unreachable terminal")
@@ -285,21 +303,33 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
     partial_edges = []
     coset_count = seed_count = 0
     partial_audit = []
+    dp_edges = []
+    dp_transitions = dp_seeds = 0
+    dp_audit = []
     while ready:
         a = ready.popleft()
         engine = engines[a]
+        full_symmetric = engine.order == factorial(engine.degree)
         representatives = []
         buckets = {}
 
         def admit(c):
             signature = engine.signature(c)
-            for previous in buckets.get(signature, ()):
-                if engine.find(previous.coloring, c) is not None:
+            if symmetric_dp and full_symmetric:
+                # Named histogram is a complete invariant for S_n; no
+                # repeated group construction or generic transporter needed.
+                if signature in buckets:
                     return
-            count = count_coloring_orbit(c, engine.generators)
-            if count.group_order != engine.order:
-                raise AssertionError("inconsistent receiving group order")
-            orbit = OrbitRepresentative(c, count.mode_count, count.stabilizer_order)
+                stab_order = prod(factorial(k) for k in Counter(c).values())
+                orbit = OrbitRepresentative(c, engine.order // stab_order, stab_order)
+            else:
+                for previous in buckets.get(signature, ()):
+                    if engine.find(previous.coloring, c) is not None:
+                        return
+                count = count_coloring_orbit(c, engine.generators)
+                if count.group_order != engine.order:
+                    raise AssertionError("inconsistent receiving group order")
+                orbit = OrbitRepresentative(c, count.mode_count, count.stabilizer_order)
             representatives.append(orbit)
             buckets.setdefault(signature, []).append(orbit)
 
@@ -317,6 +347,30 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
                 liftable.append(i)
                 for orbit in previous.orbit_representatives:
                     admit(_composition(orbit.coloring, psi))
+            elif (symmetric_dp and full_symmetric
+                    and previous.group_order == factorial(previous.profile_degree)):
+                from .cyclic_symmetric_histograms import (
+                    weighted_histogram_support, HistogramBudgetExceeded,
+                )
+                dp_edges.append(i)
+                for orbit in previous.orbit_representatives:
+                    try:
+                        support = weighted_histogram_support(
+                            orbit.coloring, psi,
+                            max_transitions=max_dp_transitions-dp_transitions,
+                        )
+                    except HistogramBudgetExceeded as exc:
+                        raise ExpansionLimitExceeded(
+                            f"exact count unavailable: edge {i}: {exc}"
+                        ) from exc
+                    if support.source_mode_count != orbit.size:
+                        raise AssertionError("full symmetric source orbit mismatch")
+                    dp_transitions += support.transition_attempts
+                    dp_seeds += len(support.seeds)
+                    dp_audit.append((i, orbit.size, support.transition_attempts,
+                                     sum(support.layer_state_counts), len(support.seeds)))
+                    for seed in support.seeds:
+                        admit(seed.target_coloring)
             else:
                 # Exact K is computed only when the caller opts in, and once
                 # per edge. Preserve prior behavior if partial_lifts is False.
@@ -373,4 +427,5 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
         raise AssertionError("incomplete SCC condensation traversal")
     return HistoryOrbitFrontier(terminal, tuple(results.values()), tuple(liftable),
                                 tuple(expanded), expanded_count, tuple(partial_edges),
-                                coset_count, seed_count, tuple(partial_audit))
+                                coset_count, seed_count, tuple(partial_audit),
+                                tuple(dp_edges), dp_transitions, dp_seeds, tuple(dp_audit))
