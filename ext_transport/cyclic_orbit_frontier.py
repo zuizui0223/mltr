@@ -4,6 +4,8 @@ Use named-color orbit representatives, not all terminal maps. A cross-SCC
 edge can transfer a whole upstream orbit as one seed when every upstream
 generator lifts through its profile pullback to the receiving group.
 Otherwise expand that upstream orbit with an explicit, fail-closed budget.
+The optional partial_lifts path first compresses via exact lift subgroups
+and double-coset representatives, with a separate coset budget.
 No polynomial-time or empirical ecological claim is made.
 """
 from __future__ import annotations
@@ -135,6 +137,12 @@ class HistoryOrbitFrontier:
     liftable_edges: tuple[int, ...]
     expanded_edges: tuple[int, ...]
     expanded_source_colorings: int
+    partial_lift_edges: tuple[int, ...] = ()
+    partial_lift_cosets: int = 0
+    partial_lift_seeds: int = 0
+    # (edge, source group order, lift group order, source orbit size,
+    #  cosets examined, representatives passed)
+    partial_lift_audit: tuple[tuple[int, int, int, int, int, int], ...] = ()
 
     @property
     def counts_by_stage(self) -> dict[str, int]:
@@ -172,17 +180,26 @@ def _expand_orbit(seed, generators):
 
 def count_history_frontier(stages: Mapping[str, int], root: str,
                            root_labels: Iterable[int], edges: Iterable[WalkEdge],
-                           terminal: str, *, max_expanded: int = 100_000
+                           terminal: str, *, max_expanded: int = 100_000,
+                           partial_lifts: bool = False, max_cosets: int = 100_000
                            ) -> HistoryOrbitFrontier:
     """Exact all-walk count for terminal and its root-reachable ancestors.
 
     The bound limits the number of distinct upstream colorings expanded,
     summed across nonliftable inter-SCC edges. Zero disallows all fallback
     expansion. It is NOT a runtime bound on group/stabilizer searches.
+    With partial_lifts=True, prefer a lift-subgroup transversal if its
+    index is smaller than the source orbit and it fits max_cosets, summed
+    across used transversals. The old default and its audit remain intact.
     """
     if (not isinstance(max_expanded, int) or isinstance(max_expanded, bool)
             or max_expanded < 0):
         raise ValueError("max_expanded must be a nonnegative integer")
+    if not isinstance(partial_lifts, bool):
+        raise ValueError("partial_lifts must be boolean")
+    if (not isinstance(max_cosets, int) or isinstance(max_cosets, bool)
+            or max_cosets < 0):
+        raise ValueError("max_cosets must be a nonnegative integer")
     audit = audit_synchronized_pairs(stages, root, root_labels, edges)
     if not audit.reachable(terminal):
         raise ValueError("unreachable terminal")
@@ -265,6 +282,9 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
     results = {}
     liftable, expanded = [], []
     expanded_count = 0
+    partial_edges = []
+    coset_count = seed_count = 0
+    partial_audit = []
     while ready:
         a = ready.popleft()
         engine = engines[a]
@@ -298,14 +318,39 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
                 for orbit in previous.orbit_representatives:
                     admit(_composition(orbit.coloring, psi))
             else:
-                expanded.append(i)
-                needed = previous.mode_count
-                if expanded_count + needed > max_expanded:
-                    raise ExpansionLimitExceeded(
-                        f"exact count unavailable: edge {i} needs {needed} "
-                        f"upstream colorings, {max_expanded-expanded_count} remaining"
-                    )
+                # Exact K is computed only when the caller opts in, and once
+                # per edge. Preserve prior behavior if partial_lifts is False.
+                lift = None
+                if partial_lifts:
+                    from .cyclic_partial_lifts import liftable_subgroup, double_coset_seeds
+                    lift = liftable_subgroup(engines[source], engine, psi)
+                index = previous.group_order // lift.order if lift is not None else None
                 for orbit in previous.orbit_representatives:
+                    if (lift is not None and index < orbit.size
+                            and coset_count + index <= max_cosets):
+                        compressed = double_coset_seeds(
+                            engines[source], lift, orbit.coloring, orbit.size,
+                            max_cosets=max_cosets-coset_count,
+                        )
+                        if i not in partial_edges:
+                            partial_edges.append(i)
+                        coset_count += compressed.cosets_examined
+                        seed_count += len(compressed.colorings)
+                        partial_audit.append((i, compressed.source_group_order,
+                                              compressed.lift_group_order,
+                                              orbit.size, compressed.cosets_examined,
+                                              len(compressed.colorings)))
+                        for c in compressed.colorings:
+                            admit(_composition(c, psi))
+                        continue
+                    if i not in expanded:
+                        expanded.append(i)
+                    needed = orbit.size
+                    if expanded_count + needed > max_expanded:
+                        raise ExpansionLimitExceeded(
+                            f"exact count unavailable: edge {i} needs {needed} "
+                            f"upstream colorings, {max_expanded-expanded_count} remaining"
+                        )
                     n_seen = 0
                     for c in _expand_orbit(orbit.coloring, previous.generators):
                         admit(_composition(c, psi))
@@ -327,4 +372,5 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
     if set(results) != set(components):
         raise AssertionError("incomplete SCC condensation traversal")
     return HistoryOrbitFrontier(terminal, tuple(results.values()), tuple(liftable),
-                                tuple(expanded), expanded_count)
+                                tuple(expanded), expanded_count, tuple(partial_edges),
+                                coset_count, seed_count, tuple(partial_audit))
