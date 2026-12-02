@@ -1,0 +1,330 @@
+"""Exact history-mode counts on the SCC ancestors of a declared terminal.
+
+Use named-color orbit representatives, not all terminal maps. A cross-SCC
+edge can transfer a whole upstream orbit as one seed when every upstream
+generator lifts through its profile pullback to the receiving group.
+Otherwise expand that upstream orbit with an explicit, fail-closed budget.
+No polynomial-time or empirical ecological claim is made.
+"""
+from __future__ import annotations
+
+from collections import Counter, deque
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from math import factorial
+
+from .cyclic_history import WalkEdge
+from .cyclic_pair_audit import audit_synchronized_pairs
+from .cyclic_group_count import _composition, _inverse, count_coloring_orbit
+
+Coloring = tuple[int, ...]
+
+
+class ExpansionLimitExceeded(ValueError):
+    """The exact count was not obtained; no partial count is returned."""
+
+
+class ColoringTransporter:
+    """Exact named-color transporter via a stabilizer-chain search.
+
+    Return p in G with c[p(i)]=d[i], or None. No orbit list is needed.
+    A generic search may still examine exponentially many group elements.
+    """
+
+    def __init__(self, degree: int, generators: Iterable[tuple[int, ...]]):
+        import sympy
+        from sympy.combinatorics import Permutation, PermutationGroup
+
+        if sympy.__version__ != "1.14.0":
+            raise RuntimeError("group-count backend requires SymPy 1.14.0")
+        if not isinstance(degree, int) or isinstance(degree, bool) or degree < 1:
+            raise ValueError("degree must be a positive integer")
+        self.degree = degree
+        self.identity = tuple(range(degree))
+        self.generators = tuple(tuple(g) for g in generators)
+        for g in self.generators:
+            if (len(g) != degree or any(not isinstance(i, int) or isinstance(i, bool)
+                                         for i in g) or set(g) != set(self.identity)):
+                raise ValueError("invalid group generator")
+        self.group = PermutationGroup([
+            Permutation(list(g), size=degree) for g in self.generators
+        ] or [Permutation(list(self.identity), size=degree)])
+        self.order = int(self.group.order())
+        self.point_orbits = tuple(tuple(sorted(o)) for o in self.group.orbits())
+        self.base = tuple(self.group.base)
+        self.transversals = tuple(tuple(tuple(p(i) for i in range(degree))
+                                       for p in table.values())
+                                  for table in self.group.basic_transversals)
+
+    def signature(self, colors: Coloring):
+        if len(colors) != self.degree:
+            raise ValueError("coloring degree mismatch")
+        return tuple(tuple(sorted(Counter(colors[i] for i in orbit).items()))
+                     for orbit in self.point_orbits)
+
+    def find(self, c: Coloring, d: Coloring) -> tuple[int, ...] | None:
+        c, d = tuple(c), tuple(d)
+        if self.signature(c) != self.signature(d):
+            return None
+        if c == d:
+            return self.identity
+        from sympy.combinatorics import Permutation
+        if self.order == 1:
+            return None
+        if len(set(c)) == self.degree:
+            inverse_colors = {color: i for i, color in enumerate(c)}
+            p = tuple(inverse_colors[color] for color in d)
+            return p if self.group.contains(Permutation(list(p), size=self.degree)) else None
+        if self.order == factorial(self.degree):
+            positions = {}
+            for i, color in enumerate(c):
+                positions.setdefault(color, deque()).append(i)
+            return tuple(positions[color].popleft() for color in d)
+
+        # A stabilizer-chain transversal at depth k fixes all earlier
+        # base points. Conventional composition p after t therefore
+        # preserves earlier matched colors. At a leaf verify all points.
+        stack = [(0, self.identity)]
+        while stack:
+            k, p = stack.pop()
+            if k == len(self.base):
+                if tuple(c[j] for j in p) == d:
+                    if not self.group.contains(Permutation(list(p), size=self.degree)):
+                        raise AssertionError("transporter not in group")
+                    return p
+                continue
+            i = self.base[k]
+            for t in reversed(self.transversals[k]):
+                if c[p[t[i]]] == d[i]:
+                    stack.append((k + 1, _composition(p, t)))
+        return None
+
+    def lifts(self, source_generators, pullback: tuple[int, ...]) -> bool:
+        """Sufficient whole-orbit transfer criterion, independent of coloring."""
+        if len(pullback) != self.degree:
+            raise ValueError("pullback degree mismatch")
+        return all(self.find(pullback, _composition(g, pullback)) is not None
+                   for g in source_generators)
+
+
+@dataclass(frozen=True)
+class OrbitRepresentative:
+    coloring: Coloring
+    size: int
+    stabilizer_order: int
+
+
+@dataclass(frozen=True)
+class ComponentCount:
+    anchor: str
+    stages: tuple[str, ...]
+    profile_degree: int
+    group_order: int
+    generators: tuple[tuple[int, ...], ...]
+    orbit_representatives: tuple[OrbitRepresentative, ...]
+
+    @property
+    def mode_count(self) -> int:
+        return sum(o.size for o in self.orbit_representatives)
+
+
+@dataclass(frozen=True)
+class HistoryOrbitFrontier:
+    terminal: str
+    components: tuple[ComponentCount, ...]
+    liftable_edges: tuple[int, ...]
+    expanded_edges: tuple[int, ...]
+    expanded_source_colorings: int
+
+    @property
+    def counts_by_stage(self) -> dict[str, int]:
+        return {v: c.mode_count for c in self.components for v in c.stages}
+
+    @property
+    def minimum_modes(self) -> int:
+        return self.counts_by_stage[self.terminal]
+
+
+def _reach(start, adjacency):
+    visited = {start}
+    queue = deque([start])
+    while queue:
+        for v in adjacency[queue.popleft()]:
+            if v not in visited:
+                visited.add(v)
+                queue.append(v)
+    return visited
+
+
+def _expand_orbit(seed, generators):
+    """Fallback only: distinct colorings of ONE upstream orbit, not paths."""
+    seen = {seed}
+    queue = deque([seed])
+    while queue:
+        c = queue.popleft()
+        yield c
+        for g in generators:
+            nxt = _composition(c, g)
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+
+
+def count_history_frontier(stages: Mapping[str, int], root: str,
+                           root_labels: Iterable[int], edges: Iterable[WalkEdge],
+                           terminal: str, *, max_expanded: int = 100_000
+                           ) -> HistoryOrbitFrontier:
+    """Exact all-walk count for terminal and its root-reachable ancestors.
+
+    The bound limits the number of distinct upstream colorings expanded,
+    summed across nonliftable inter-SCC edges. Zero disallows all fallback
+    expansion. It is NOT a runtime bound on group/stabilizer searches.
+    """
+    if (not isinstance(max_expanded, int) or isinstance(max_expanded, bool)
+            or max_expanded < 0):
+        raise ValueError("max_expanded must be a nonnegative integer")
+    audit = audit_synchronized_pairs(stages, root, root_labels, edges)
+    if not audit.reachable(terminal):
+        raise ValueError("unreachable terminal")
+    if audit.conflict(terminal):
+        raise ValueError("conflicting terminal walk: no complete history-mode count")
+
+    # Restrict to reachable stages that can reach the requested terminal.
+    reverse = {v: [] for v in audit.sizes}
+    for e in audit.edges:
+        reverse[e.target].append(e.source)
+    relevant = {v for v in _reach(terminal, reverse) if audit.reachable(v)}
+    if any(audit.conflict(v) for v in relevant):
+        raise AssertionError("conflict failed to propagate to terminal")
+    out = {v: [] for v in relevant}
+    back = {v: [] for v in relevant}
+    edge_ids = []
+    for i, e in enumerate(audit.edges):
+        if e.source in relevant and e.target in relevant:
+            out[e.source].append(e.target)
+            back[e.target].append(e.source)
+            edge_ids.append(i)
+
+    # Explicit SCC partition by mutual reachability; no recursion.
+    owner = {}
+    components = {}
+    for v in sorted(relevant):
+        if v in owner:
+            continue
+        members = tuple(sorted(_reach(v, out) & _reach(v, back)))
+        anchor = root if root in members else members[0]
+        components[anchor] = members
+        owner.update((u, anchor) for u in members)
+
+    blocks = {v: audit.profile_blocks(v) for v in relevant}
+    pullbacks = {i: audit.profile_pullback(i) for i in edge_ids}
+    inner = {v: [] for v in relevant}
+    incoming = {a: [] for a in components}
+    next_components = {a: set() for a in components}
+    predecessors = {a: set() for a in components}
+    for i in edge_ids:
+        e = audit.edges[i]
+        a, b = owner[e.source], owner[e.target]
+        if a == b:
+            inner[e.source].append(i)
+        else:
+            incoming[b].append(i)
+            next_components[a].add(b)
+            predecessors[b].add(a)
+
+    frames = {}
+    engines = {}
+    for a, members in components.items():
+        n = len(blocks[a])
+        identity = tuple(range(n))
+        frames[a] = identity
+        queue = deque([a])
+        while queue:
+            u = queue.popleft()
+            for i in inner[u]:
+                v = audit.edges[i].target
+                phi = pullbacks[i]
+                if len(phi) != n or set(phi) != set(identity):
+                    raise AssertionError("internal SCC pullback not bijective")
+                if v not in frames:
+                    frames[v] = _composition(frames[u], phi)
+                    queue.append(v)
+        if any(v not in frames for v in members):
+            raise AssertionError("SCC reference frames incomplete")
+        gens = []
+        for u in members:
+            for i in inner[u]:
+                v = audit.edges[i].target
+                gens.append(_composition(_composition(frames[u], pullbacks[i]),
+                                         _inverse(frames[v])))
+        engines[a] = ColoringTransporter(n, gens)
+
+    # Topological propagation on the condensation DAG.
+    indegree = {a: len(p) for a, p in predecessors.items()}
+    ready = deque(sorted(a for a, d in indegree.items() if d == 0))
+    results = {}
+    liftable, expanded = [], []
+    expanded_count = 0
+    while ready:
+        a = ready.popleft()
+        engine = engines[a]
+        representatives = []
+        buckets = {}
+
+        def admit(c):
+            signature = engine.signature(c)
+            for previous in buckets.get(signature, ()):
+                if engine.find(previous.coloring, c) is not None:
+                    return
+            count = count_coloring_orbit(c, engine.generators)
+            if count.group_order != engine.order:
+                raise AssertionError("inconsistent receiving group order")
+            orbit = OrbitRepresentative(c, count.mode_count, count.stabilizer_order)
+            representatives.append(orbit)
+            buckets.setdefault(signature, []).append(orbit)
+
+        if a == root:
+            admit(tuple(audit.initial[b[0]] for b in blocks[root]))
+        for i in incoming[a]:
+            e = audit.edges[i]
+            source = owner[e.source]
+            previous = results[source]
+            psi = _composition(_composition(frames[e.source], pullbacks[i]),
+                               _inverse(frames[e.target]))
+            if set(psi) != set(range(previous.profile_degree)):
+                raise AssertionError("inter-component pullback not onto")
+            if engine.lifts(previous.generators, psi):
+                liftable.append(i)
+                for orbit in previous.orbit_representatives:
+                    admit(_composition(orbit.coloring, psi))
+            else:
+                expanded.append(i)
+                needed = previous.mode_count
+                if expanded_count + needed > max_expanded:
+                    raise ExpansionLimitExceeded(
+                        f"exact count unavailable: edge {i} needs {needed} "
+                        f"upstream colorings, {max_expanded-expanded_count} remaining"
+                    )
+                for orbit in previous.orbit_representatives:
+                    n_seen = 0
+                    for c in _expand_orbit(orbit.coloring, previous.generators):
+                        admit(_composition(c, psi))
+                        n_seen += 1
+                    if n_seen != orbit.size:
+                        raise AssertionError("upstream expansion disagrees with orbit count")
+                    expanded_count += n_seen
+        if not representatives:
+            raise AssertionError("reachable component without an ingress orbit")
+        report = ComponentCount(a, components[a], engine.degree, engine.order,
+                                engine.generators, tuple(representatives))
+        if any(report.mode_count < results[p].mode_count for p in predecessors[a]):
+            raise AssertionError("history count decreased along a total edge")
+        results[a] = report
+        for b in sorted(next_components[a]):
+            indegree[b] -= 1
+            if indegree[b] == 0:
+                ready.append(b)
+    if set(results) != set(components):
+        raise AssertionError("incomplete SCC condensation traversal")
+    return HistoryOrbitFrontier(terminal, tuple(results.values()), tuple(liftable),
+                                tuple(expanded), expanded_count)
