@@ -1,0 +1,29 @@
+name: Cyclic history group counting
+
+on:
+  pull_request:
+    paths:
+      - 'ext_transport/cyclic_*.py'
+      - 'tests/test_cyclic_*.py'
+      - 'pyproject.toml'
+      - '.github/workflows/cyclic-group-count.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exact-group-count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned optional group backend
+        run: python -m pip install -e '.[dev,groups]'
+      - name: Require exact backend version
+        run: python -c "import sympy; assert sympy.__version__ == '1.14.0'"
+      - name: Run cyclic history, profile, pair and group-count tests
+        run: python -m pytest tests/test_cyclic_history.py tests/test_cyclic_profiles.py tests/test_cyclic_pair_audit.py tests/test_cyclic_group_count.py -ra
