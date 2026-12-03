@@ -8,6 +8,7 @@ The optional partial_lifts path first compresses via exact lift subgroups
 and double-coset representatives, with a separate coset budget.
 The optional symmetric_dp path computes weighted histogram support directly
 when both return groups are full symmetric, without any coset transversal.
+The optional block_dp generalizes this to independent symmetric products.
 No polynomial-time or empirical ecological claim is made.
 """
 from __future__ import annotations
@@ -55,6 +56,11 @@ class ColoringTransporter:
         ] or [Permutation(list(self.identity), size=degree)])
         self.order = int(self.group.order())
         self.point_orbits = tuple(tuple(sorted(o)) for o in self.group.orbits())
+        # Every group preserves its point orbits. Equality of orders certifies
+        # the entire independent direct product, not just transitivity.
+        self.is_symmetric_product = self.order == prod(
+            factorial(len(o)) for o in self.point_orbits
+        )
         self.base = tuple(self.group.base)
         self.transversals = tuple(tuple(tuple(p(i) for i in range(degree))
                                        for p in table.values())
@@ -79,11 +85,17 @@ class ColoringTransporter:
             inverse_colors = {color: i for i, color in enumerate(c)}
             p = tuple(inverse_colors[color] for color in d)
             return p if self.group.contains(Permutation(list(p), size=self.degree)) else None
-        if self.order == factorial(self.degree):
-            positions = {}
-            for i, color in enumerate(c):
-                positions.setdefault(color, deque()).append(i)
-            return tuple(positions[color].popleft() for color in d)
+        if self.is_symmetric_product:
+            # Signature equality is sufficient only for the full independent
+            # product; construct a within-point-orbit transporter directly.
+            p = [-1] * self.degree
+            for orbit in self.point_orbits:
+                positions = {}
+                for i in orbit:
+                    positions.setdefault(c[i], deque()).append(i)
+                for i in orbit:
+                    p[i] = positions[d[i]].popleft()
+            return tuple(p)
 
         # A stabilizer-chain transversal at depth k fixes all earlier
         # base points. Conventional composition p after t therefore
@@ -150,6 +162,11 @@ class HistoryOrbitFrontier:
     symmetric_dp_seeds: int = 0
     # (edge, source orbit size, transition attempts, total layer states, seeds)
     symmetric_dp_audit: tuple[tuple[int, int, int, int, int], ...] = ()
+    block_dp_edges: tuple[int, ...] = ()
+    block_dp_transitions: int = 0
+    block_dp_seeds: int = 0
+    # (edge, source orbit size, transition attempts, total layer states, seeds)
+    block_dp_audit: tuple[tuple[int, int, int, int, int], ...] = ()
 
     @property
     def counts_by_stage(self) -> dict[str, int]:
@@ -190,7 +207,9 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
                            terminal: str, *, max_expanded: int = 100_000,
                            partial_lifts: bool = False, max_cosets: int = 100_000,
                            symmetric_dp: bool = False,
-                           max_dp_transitions: int = 1_000_000
+                           max_dp_transitions: int = 1_000_000,
+                           block_dp: bool = False,
+                           max_block_dp_transitions: int = 1_000_000
                            ) -> HistoryOrbitFrontier:
     """Exact all-walk count for terminal and its root-reachable ancestors.
 
@@ -203,7 +222,11 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
     between full symmetric groups prefer exact weighted-histogram DP over
     either expansion strategy. Its separate cumulative transition budget
     fails closed if exhausted (no silent fallback). The old default and its
-    audit remain intact. None of these budgets bounds generic group searches.
+    audit remain intact. With block_dp=True, a separate exact DP handles
+    full independent products of symmetric groups, with its own cumulative
+    max_block_dp_transitions budget. If both options are enabled, the original
+    full-symmetric DP retains precedence. None of these budgets bounds
+    generic group searches.
     """
     if (not isinstance(max_expanded, int) or isinstance(max_expanded, bool)
             or max_expanded < 0):
@@ -218,6 +241,12 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
     if (not isinstance(max_dp_transitions, int) or isinstance(max_dp_transitions, bool)
             or max_dp_transitions < 0):
         raise ValueError("max_dp_transitions must be a nonnegative integer")
+    if not isinstance(block_dp, bool):
+        raise ValueError("block_dp must be boolean")
+    if (not isinstance(max_block_dp_transitions, int)
+            or isinstance(max_block_dp_transitions, bool)
+            or max_block_dp_transitions < 0):
+        raise ValueError("max_block_dp_transitions must be a nonnegative integer")
     audit = audit_synchronized_pairs(stages, root, root_labels, edges)
     if not audit.reachable(terminal):
         raise ValueError("unreachable terminal")
@@ -306,6 +335,9 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
     dp_edges = []
     dp_transitions = dp_seeds = 0
     dp_audit = []
+    block_edges = []
+    block_transitions = block_seeds = 0
+    block_audit = []
     while ready:
         a = ready.popleft()
         engine = engines[a]
@@ -315,12 +347,16 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
 
         def admit(c):
             signature = engine.signature(c)
-            if symmetric_dp and full_symmetric:
-                # Named histogram is a complete invariant for S_n; no
-                # repeated group construction or generic transporter needed.
+            if ((symmetric_dp and full_symmetric)
+                    or (block_dp and engine.is_symmetric_product)):
+                # The ordered point-orbit histograms are complete invariants
+                # for the full independent product, including S_n itself.
                 if signature in buckets:
                     return
-                stab_order = prod(factorial(k) for k in Counter(c).values())
+                stab_order = prod(
+                    factorial(k) for point_orbit in engine.point_orbits
+                    for k in Counter(c[i] for i in point_orbit).values()
+                )
                 orbit = OrbitRepresentative(c, engine.order // stab_order, stab_order)
             else:
                 for previous in buckets.get(signature, ()):
@@ -369,6 +405,31 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
                     dp_seeds += len(support.seeds)
                     dp_audit.append((i, orbit.size, support.transition_attempts,
                                      sum(support.layer_state_counts), len(support.seeds)))
+                    for seed in support.seeds:
+                        admit(seed.target_coloring)
+            elif (block_dp and engine.is_symmetric_product
+                    and engines[source].is_symmetric_product):
+                from .cyclic_block_histograms import (
+                    block_histogram_support, HistogramBudgetExceeded,
+                )
+                block_edges.append(i)
+                for orbit in previous.orbit_representatives:
+                    try:
+                        support = block_histogram_support(
+                            orbit.coloring, psi, engines[source].point_orbits,
+                            engine.point_orbits,
+                            max_transitions=max_block_dp_transitions-block_transitions,
+                        )
+                    except HistogramBudgetExceeded as exc:
+                        raise ExpansionLimitExceeded(
+                            f"exact count unavailable: edge {i}: {exc}"
+                        ) from exc
+                    if support.source_mode_count != orbit.size:
+                        raise AssertionError("symmetric product source orbit mismatch")
+                    block_transitions += support.transition_attempts
+                    block_seeds += len(support.seeds)
+                    block_audit.append((i, orbit.size, support.transition_attempts,
+                                        sum(support.layer_state_counts), len(support.seeds)))
                     for seed in support.seeds:
                         admit(seed.target_coloring)
             else:
@@ -428,4 +489,6 @@ def count_history_frontier(stages: Mapping[str, int], root: str,
     return HistoryOrbitFrontier(terminal, tuple(results.values()), tuple(liftable),
                                 tuple(expanded), expanded_count, tuple(partial_edges),
                                 coset_count, seed_count, tuple(partial_audit),
-                                tuple(dp_edges), dp_transitions, dp_seeds, tuple(dp_audit))
+                                tuple(dp_edges), dp_transitions, dp_seeds, tuple(dp_audit),
+                                tuple(block_edges), block_transitions, block_seeds,
+                                tuple(block_audit))
