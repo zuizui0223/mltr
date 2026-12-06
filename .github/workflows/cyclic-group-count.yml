@@ -26,4 +26,4 @@ jobs:
       - name: Require exact backend version
         run: python -c "import sympy; assert sympy.__version__ == '1.14.0'"
       - name: Run cyclic history, profile, pair and group-count tests
-        run: python -m pytest tests/test_cyclic_history.py tests/test_cyclic_profiles.py tests/test_cyclic_pair_audit.py tests/test_cyclic_group_count.py tests/test_cyclic_orbit_frontier.py tests/test_cyclic_partial_lifts.py tests/test_cyclic_symmetric_histograms.py tests/test_cyclic_block_histograms.py -ra
+        run: python -m pytest tests/test_cyclic_history.py tests/test_cyclic_profiles.py tests/test_cyclic_pair_audit.py tests/test_cyclic_group_count.py tests/test_cyclic_orbit_frontier.py tests/test_cyclic_partial_lifts.py tests/test_cyclic_symmetric_histograms.py tests/test_cyclic_block_histograms.py tests/test_cyclic_memory_amplification.py -ra
